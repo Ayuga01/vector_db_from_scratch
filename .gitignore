@@ -3,6 +3,10 @@
 *.o
 *.out
 a.out
+/db
+/vectordb
+/benchmark
+/benchmark_bin
 
 # Build directories
 build/
