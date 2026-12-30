@@ -3,6 +3,7 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <functional>
 #include <iomanip>
@@ -582,7 +583,11 @@ std::string jS(const std::string &s) {
       o += "\\r";
     else if (c == '\t')
       o += "\\t";
-    else
+    else if ((unsigned char)c < 0x20) { // JSON forbids raw control characters
+      char buf[7];
+      std::snprintf(buf, sizeof buf, "\\u%04x", (unsigned)c);
+      o += buf;
+    } else
       o += c;
   }
   return o + '"';
@@ -611,7 +616,43 @@ std::vector<float> parseVec(const std::string &s) {
   return v;
 }
 
-// Extract a JSON string field value (handles basic escape sequences)
+// Parse the 4 hex digits of a \uXXXX escape at s[p]; -1 if malformed
+int parseHex4(const std::string &s, size_t p) {
+  if (p + 4 > s.size())
+    return -1;
+  int v = 0;
+  for (size_t i = p; i < p + 4; i++) {
+    char c = s[i];
+    int d = c >= '0' && c <= '9'   ? c - '0'
+            : c >= 'a' && c <= 'f' ? c - 'a' + 10
+            : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                                   : -1;
+    if (d < 0)
+      return -1;
+    v = v * 16 + d;
+  }
+  return v;
+}
+
+void appendUtf8(std::string &s, int cp) {
+  if (cp < 0x80) {
+    s += (char)cp;
+  } else if (cp < 0x800) {
+    s += (char)(0xC0 | cp >> 6);
+    s += (char)(0x80 | (cp & 0x3F));
+  } else if (cp < 0x10000) {
+    s += (char)(0xE0 | cp >> 12);
+    s += (char)(0x80 | (cp >> 6 & 0x3F));
+    s += (char)(0x80 | (cp & 0x3F));
+  } else {
+    s += (char)(0xF0 | cp >> 18);
+    s += (char)(0x80 | (cp >> 12 & 0x3F));
+    s += (char)(0x80 | (cp >> 6 & 0x3F));
+    s += (char)(0x80 | (cp & 0x3F));
+  }
+}
+
+// Extract a JSON string field value, decoding escape sequences to UTF-8
 std::string extractStr(const std::string &body, const std::string &key) {
   size_t p = body.find('"' + key + '"');
   if (p == std::string::npos)
@@ -644,6 +685,32 @@ std::string extractStr(const std::string &body, const std::string &key) {
       case 't':
         result += '\t';
         break;
+      case 'b':
+        result += '\b';
+        break;
+      case 'f':
+        result += '\f';
+        break;
+      case 'u': {
+        int cp = parseHex4(body, p + 1);
+        if (cp < 0) { // malformed: keep the text as is
+          result += 'u';
+          break;
+        }
+        p += 4;
+        // Characters above U+FFFF arrive as a surrogate pair of two escapes
+        if (cp >= 0xD800 && cp <= 0xDBFF && body.compare(p + 1, 2, "\\u") == 0) {
+          int lo = parseHex4(body, p + 3);
+          if (lo >= 0xDC00 && lo <= 0xDFFF) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+            p += 6;
+          }
+        }
+        if (cp >= 0xD800 && cp <= 0xDFFF)
+          cp = 0xFFFD; // unpaired surrogate
+        appendUtf8(result, cp);
+        break;
+      }
       default:
         result += body[p];
         break;
@@ -752,22 +819,8 @@ class OllamaClient {
 
   // Escape a string for embedding inside a JSON string literal
   std::string esc(const std::string &s) {
-    std::string o;
-    for (char c : s) {
-      if (c == '"')
-        o += "\\\"";
-      else if (c == '\\')
-        o += "\\\\";
-      else if (c == '\n')
-        o += "\\n";
-      else if (c == '\r')
-        o += "\\r";
-      else if (c == '\t')
-        o += "\\t";
-      else
-        o += c;
-    }
-    return o;
+    auto quoted = jS(s);
+    return quoted.substr(1, quoted.size() - 2);
   }
 
   // Parse {"embedding":[...]} from Ollama /api/embeddings response
