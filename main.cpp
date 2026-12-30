@@ -250,11 +250,30 @@ class HNSW {
     return res;
   }
 
-  std::vector<int> selectNbrs(std::vector<std::pair<float, int>> &cands,
-                              int maxM) {
-    std::vector<int> r;
-    for (int i = 0; i < std::min((int)cands.size(), maxM); i++)
-      r.push_back(cands[i].second);
+  // Diverse neighbor selection (HNSW paper, Algorithm 4). cands must be sorted
+  // by distance to the base node. A candidate is kept only if it is closer to
+  // the base than to every neighbor already kept; spare slots are filled with
+  // the nearest rejects. Keeping just the closest maxM instead cuts the links
+  // between clusters and leaves most of the graph unreachable.
+  std::vector<int> selectNbrs(const std::vector<std::pair<float, int>> &cands,
+                              int maxM, const DistFn &dist) {
+    std::vector<int> r, rejected;
+    for (auto &[d, id] : cands) {
+      if ((int)r.size() >= maxM)
+        break;
+      bool diverse = true;
+      for (int kept : r)
+        if (dist(G[id].item.emb, G[kept].item.emb) < d) {
+          diverse = false;
+          break;
+        }
+      (diverse ? r : rejected).push_back(id);
+    }
+    for (int id : rejected) {
+      if ((int)r.size() >= maxM)
+        break;
+      r.push_back(id);
+    }
     return r;
   }
 
@@ -285,7 +304,7 @@ public:
     for (int lc = std::min(topLayer, lvl); lc >= 0; lc--) {
       auto W = searchLayer(item.emb, ep, ef_build, lc, dist);
       int maxM = (lc == 0) ? M0 : M;
-      auto sel = selectNbrs(W, maxM);
+      auto sel = selectNbrs(W, maxM, dist);
       G[id].nbrs[lc] = sel;
 
       for (int nid : sel) {
@@ -301,9 +320,7 @@ public:
             if (G.count(c))
               ds.push_back({dist(G[nid].item.emb, G[c].item.emb), c});
           std::sort(ds.begin(), ds.end());
-          conn.clear();
-          for (int i = 0; i < maxM && i < (int)ds.size(); i++)
-            conn.push_back(ds[i].second);
+          conn = selectNbrs(ds, maxM, dist);
         }
       }
       if (!W.empty())
