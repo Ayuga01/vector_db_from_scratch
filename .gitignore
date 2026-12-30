@@ -8,6 +8,10 @@ a.out
 /benchmark
 /benchmark_bin
 
+# Benchmark dataset
+/sift/
+/sift.tar.gz
+
 # Build directories
 build/
 bin/

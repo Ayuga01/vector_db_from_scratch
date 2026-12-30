@@ -1,7 +1,7 @@
 // =====================================================================
 //  benchmark.cpp — standalone ANN benchmark harness for VectorDB
 //
-//  Reproduces the resume metrics:
+//  Measures, on synthetic clustered vectors or the SIFT1M dataset:
 //    - Recall@10 of HNSW / KD-Tree vs exact brute-force ground truth
 //    - Average query latency (microseconds) for all three indexes
 //    - Speedup of HNSW over brute force
@@ -13,11 +13,18 @@
 //  Run:    ./benchmark                 (defaults: 10000 vectors, 128 dims)
 //          ./benchmark 20000 256 500   (N dims queries)
 //          ./benchmark 10000 128 200 euclidean
+//          ./benchmark --sift DIR 100000 1000 50   (DIR N queries ef)
+//
+//  SIFT1M: http://corpus-texmex.irisa.fr/ (sift.tar.gz). DIR is the
+//  extracted folder with sift_base.fvecs and sift_query.fvecs. The first N
+//  base vectors are indexed; distance is euclidean.
 // =====================================================================
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <fstream>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -413,6 +420,26 @@ std::vector<std::vector<float>> makeDataset(int n, int dims, int clusters,
 }
 
 // =====================================================================
+//  SIFT DATASET
+// =====================================================================
+
+// Read up to n vectors from an .fvecs file: each is an int32 dimension
+// followed by that many float32 values, little-endian.
+std::vector<std::vector<float>> readFvecs(const std::string &path, int n,
+                                          int dims) {
+  std::ifstream f(path, std::ios::binary);
+  std::vector<std::vector<float>> data;
+  std::int32_t d = 0;
+  while ((int)data.size() < n && f.read((char *)&d, sizeof d) && d == dims) {
+    std::vector<float> v(dims);
+    if (!f.read((char *)v.data(), dims * sizeof(float)))
+      break;
+    data.push_back(std::move(v));
+  }
+  return data;
+}
+
+// =====================================================================
 //  METRICS
 // =====================================================================
 
@@ -453,22 +480,36 @@ int main(int argc, char **argv) {
   const int CLUSTERS = 200;
   const unsigned SEED = 42;
 
-  if (argc > 1)
-    N = std::stoi(argv[1]);
-  if (argc > 2)
-    DIMS = std::stoi(argv[2]);
-  if (argc > 3)
-    Q = std::stoi(argv[3]);
-  if (argc > 4)
-    metric = argv[4];
-  if (argc > 5)
-    EF = std::stoi(argv[5]);
+  const bool sift = argc > 1 && std::string(argv[1]) == "--sift";
+  if (sift) {
+    if (argc < 3) {
+      std::cerr << "usage: ./benchmark --sift DIR [N] [queries] [ef]\n";
+      return 1;
+    }
+    N = argc > 3 ? std::stoi(argv[3]) : 100000;
+    Q = argc > 4 ? std::stoi(argv[4]) : 1000;
+    if (argc > 5)
+      EF = std::stoi(argv[5]);
+    metric = "euclidean";
+  } else {
+    if (argc > 1)
+      N = std::stoi(argv[1]);
+    if (argc > 2)
+      DIMS = std::stoi(argv[2]);
+    if (argc > 3)
+      Q = std::stoi(argv[3]);
+    if (argc > 4)
+      metric = argv[4];
+    if (argc > 5)
+      EF = std::stoi(argv[5]);
+  }
 
   DistFn dist = getDistFn(metric);
 
   std::cout << "===============================================\n";
   std::cout << "  VectorDB ANN Benchmark\n";
   std::cout << "===============================================\n";
+  std::cout << "  dataset : " << (sift ? "SIFT1M" : "synthetic") << "\n";
   std::cout << "  vectors : " << N << "\n";
   std::cout << "  dims    : " << DIMS << "\n";
   std::cout << "  queries : " << Q << "\n";
@@ -477,13 +518,26 @@ int main(int argc, char **argv) {
   std::cout << "  HNSW ef : " << EF << "   M=16  ef_build=200\n";
   std::cout << "-----------------------------------------------\n";
 
-  // ---- generate data ------------------------------------------------
-  std::cout << "Generating clustered dataset..." << std::endl;
-  // Draw data and queries in one call so they share cluster centers, then hold
-  // out the last Q points as queries (they are never inserted in an index).
-  auto data = makeDataset(N + Q, DIMS, CLUSTERS, SEED);
-  std::vector<std::vector<float>> queries(data.begin() + N, data.end());
-  data.resize(N);
+  // ---- load or generate data ----------------------------------------
+  std::vector<std::vector<float>> data, queries;
+  if (sift) {
+    const std::string dir = argv[2];
+    std::cout << "Loading SIFT vectors..." << std::endl;
+    data = readFvecs(dir + "/sift_base.fvecs", N, DIMS);
+    queries = readFvecs(dir + "/sift_query.fvecs", Q, DIMS);
+    if ((int)data.size() != N || (int)queries.size() != Q) {
+      std::cerr << "Could not read " << N << " base and " << Q
+                << " query vectors from " << dir << "\n";
+      return 1;
+    }
+  } else {
+    std::cout << "Generating clustered dataset..." << std::endl;
+    // Draw data and queries in one call so they share cluster centers, then
+    // hold out the last Q points as queries (never inserted in an index).
+    data = makeDataset(N + Q, DIMS, CLUSTERS, SEED);
+    queries.assign(data.begin() + N, data.end());
+    data.resize(N);
+  }
 
   // ---- build indexes ------------------------------------------------
   BruteForce bf;
