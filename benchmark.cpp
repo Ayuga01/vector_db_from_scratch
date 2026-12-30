@@ -92,6 +92,8 @@ public:
 
   std::vector<std::pair<float, int>> knn(const std::vector<float> &q, int k,
                                          DistFn dist) {
+    if (k <= 0)
+      return {};
     std::vector<std::pair<float, int>> r;
     r.reserve(items.size());
     for (auto &v : items)
@@ -115,8 +117,26 @@ struct KDNode {
 };
 
 class KDTree {
-  KDNode *root = nullptr;
+  KDNode *root = nullptr;    // raw vectors: euclidean, manhattan
+  KDNode *cosRoot = nullptr; // unit-length vectors: cosine
   int dims;
+
+  static std::vector<float> normalized(std::vector<float> v) {
+    float n = 0;
+    for (float x : v)
+      n += x * x;
+    n = std::sqrt(n);
+    if (n > 0)
+      for (float &x : v)
+        x /= n;
+    return v;
+  }
+
+  static bool isCosine(const DistFn &dist) {
+    auto fn = dist.target<float (*)(const std::vector<float> &,
+                                    const std::vector<float> &)>();
+    return fn && *fn == cosine;
+  }
 
   void destroy(KDNode *n) {
     if (!n)
@@ -138,7 +158,7 @@ class KDTree {
   }
 
   void knn(KDNode *n, const std::vector<float> &q, int k, int d, DistFn dist,
-           std::priority_queue<std::pair<float, int>> &heap) {
+           bool cos, std::priority_queue<std::pair<float, int>> &heap) {
     if (!n)
       return;
     float dn = dist(q, n->item.emb);
@@ -151,21 +171,37 @@ class KDTree {
     float diff = q[ax] - n->item.emb[ax];
     KDNode *closer = diff < 0 ? n->left : n->right;
     KDNode *farther = diff < 0 ? n->right : n->left;
-    knn(closer, q, k, d + 1, dist, heap);
-    if ((int)heap.size() < k || std::abs(diff) < heap.top().first)
-      knn(farther, q, k, d + 1, dist, heap);
+    knn(closer, q, k, d + 1, dist, cos, heap);
+    // Smallest distance possible across the split. For unit vectors, cosine
+    // distance is |a - b|^2 / 2, so the axis gap gives diff^2 / 2.
+    float bound = cos ? diff * diff / 2 : std::abs(diff);
+    if ((int)heap.size() < k || bound < heap.top().first)
+      knn(farther, q, k, d + 1, dist, cos, heap);
   }
 
 public:
   explicit KDTree(int d) : dims(d) {}
-  ~KDTree() { destroy(root); }
+  ~KDTree() {
+    destroy(root);
+    destroy(cosRoot);
+  }
 
-  void insert(const VectorItem &v) { root = ins(root, v, 0); }
+  void insert(const VectorItem &v) {
+    root = ins(root, v, 0);
+    VectorItem unit = v;
+    unit.emb = normalized(v.emb);
+    cosRoot = ins(cosRoot, unit, 0);
+  }
 
   std::vector<std::pair<float, int>> knn(const std::vector<float> &q, int k,
                                          DistFn dist) {
+    if (k <= 0)
+      return {};
     std::priority_queue<std::pair<float, int>> heap;
-    knn(root, q, k, 0, dist, heap);
+    if (isCosine(dist))
+      knn(cosRoot, normalized(q), k, 0, dist, true, heap);
+    else
+      knn(root, q, k, 0, dist, false, heap);
     std::vector<std::pair<float, int>> r;
     while (!heap.empty()) {
       r.push_back(heap.top());
@@ -327,7 +363,7 @@ public:
 
   std::vector<std::pair<float, int>> knn(const std::vector<float> &q, int k,
                                          int ef, DistFn dist) {
-    if (entryPt == -1)
+    if (entryPt == -1 || k <= 0)
       return {};
     int ep = entryPt;
     for (int lc = topLayer; lc > 0; lc--) {
