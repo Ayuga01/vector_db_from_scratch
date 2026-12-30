@@ -208,6 +208,3 @@ ollama pull llama3.2:1b
 
 Then update the `genModel` value in `main.cpp`, rebuild, and restart the app.
 
-## License
-
-MIT
