@@ -691,10 +691,17 @@ bool parseBody(const std::string &b, std::string &meta, std::string &cat,
   return !meta.empty() && !emb.empty();
 }
 
-void cors(httplib::Response &res) {
-  res.set_header("Access-Control-Allow-Origin", "*");
-  res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-  res.set_header("Access-Control-Allow-Headers", "Content-Type");
+// True if the request came from our own page or a non-browser client.
+// Host must be a loopback name, which stops DNS rebinding (another site's
+// domain pointed at 127.0.0.1). Browsers send Origin on every cross-site
+// POST/DELETE, so when present it must match the address we were reached at.
+bool isLocalRequest(const httplib::Request &req) {
+  auto host = req.get_header_value("Host");
+  auto name = host.substr(0, host.rfind(':'));
+  if (name != "localhost" && name != "127.0.0.1")
+    return false;
+  return !req.has_header("Origin") ||
+         req.get_header_value("Origin") == "http://" + host;
 }
 
 // =====================================================================
@@ -1028,16 +1035,20 @@ int main() {
 
   httplib::Server svr;
 
-  // CORS preflight
-  svr.Options(".*", [](const httplib::Request &, httplib::Response &res) {
-    cors(res);
-    res.status = 204;
-  });
+  // Reject requests made by other websites through the user's browser
+  svr.set_pre_routing_handler(
+      [](const httplib::Request &req, httplib::Response &res) {
+        if (isLocalRequest(req))
+          return httplib::Server::HandlerResponse::Unhandled;
+        res.status = 403;
+        res.set_content("{\"error\":\"cross-site request rejected\"}",
+                        "application/json");
+        return httplib::Server::HandlerResponse::Handled;
+      });
 
   // ── DEMO VECTOR ENDPOINTS ─────────────────────────────────────────
 
   svr.Get("/search", [&](const httplib::Request &req, httplib::Response &res) {
-    cors(res);
     auto q = parseVec(req.get_param_value("v"));
     if ((int)q.size() != DIMS) {
       res.set_content("{\"error\":\"need " + std::to_string(DIMS) +
@@ -1075,7 +1086,6 @@ int main() {
   });
 
   svr.Post("/insert", [&](const httplib::Request &req, httplib::Response &res) {
-    cors(res);
     std::string meta, cat;
     std::vector<float> emb;
     if (!parseBody(req.body, meta, cat, emb) || (int)emb.size() != DIMS) {
@@ -1088,7 +1098,6 @@ int main() {
 
   svr.Delete(R"(/delete/(\d+))", [&](const httplib::Request &req,
                                      httplib::Response &res) {
-    cors(res);
     int id = std::stoi(req.matches[1]);
     bool ok = db.remove(id);
     res.set_content("{\"ok\":" + std::string(ok ? "true" : "false") + "}",
@@ -1096,7 +1105,6 @@ int main() {
   });
 
   svr.Get("/items", [&](const httplib::Request &, httplib::Response &res) {
-    cors(res);
     auto items = db.all();
     std::ostringstream ss;
     ss << '[';
@@ -1114,7 +1122,6 @@ int main() {
 
   svr.Get("/benchmark",
           [&](const httplib::Request &req, httplib::Response &res) {
-            cors(res);
             auto q = parseVec(req.get_param_value("v"));
             if ((int)q.size() != DIMS) {
               res.set_content("{\"error\":\"need " + std::to_string(DIMS) +
@@ -1138,7 +1145,6 @@ int main() {
           });
 
   svr.Get("/hnsw-info", [&](const httplib::Request &, httplib::Response &res) {
-    cors(res);
     auto gi = db.hnswInfo();
     std::ostringstream ss;
     ss << "{\"topLayer\":" << gi.topLayer << ",\"nodeCount\":" << gi.nodeCount
@@ -1181,7 +1187,6 @@ int main() {
   // Chunks the text, embeds each chunk via Ollama, stores in DocumentDB
   svr.Post(
       "/doc/insert", [&](const httplib::Request &req, httplib::Response &res) {
-        cors(res);
         auto title = extractStr(req.body, "title");
         auto text = extractStr(req.body, "text");
         if (title.empty() || text.empty()) {
@@ -1225,7 +1230,6 @@ int main() {
   // DELETE /doc/delete/123
   svr.Delete(R"(/doc/delete/(\d+))", [&](const httplib::Request &req,
                                          httplib::Response &res) {
-    cors(res);
     int id = std::stoi(req.matches[1]);
     bool ok = docDB.remove(id);
     res.set_content("{\"ok\":" + std::string(ok ? "true" : "false") + "}",
@@ -1234,7 +1238,6 @@ int main() {
 
   // GET /doc/list
   svr.Get("/doc/list", [&](const httplib::Request &, httplib::Response &res) {
-    cors(res);
     auto docs = docDB.all();
     std::ostringstream ss;
     ss << '[';
@@ -1258,7 +1261,6 @@ int main() {
   // Fast retrieval for the UI visualizer
   svr.Post("/doc/search", [&](const httplib::Request &req,
                               httplib::Response &res) {
-    cors(res);
     auto question = extractStr(req.body, "question");
     int k = extractInt(req.body, "k", 3);
     if (question.empty()) {
@@ -1292,7 +1294,6 @@ int main() {
   // Full RAG pipeline: embed → retrieve → generate
   svr.Post("/doc/ask", [&](const httplib::Request &req,
                            httplib::Response &res) {
-    cors(res);
     auto question = extractStr(req.body, "question");
     int k = extractInt(req.body, "k", 3);
     if (question.empty()) {
@@ -1350,7 +1351,6 @@ int main() {
 
   // GET /status
   svr.Get("/status", [&](const httplib::Request &, httplib::Response &res) {
-    cors(res);
     bool up = ollama.isAvailable();
     std::ostringstream ss;
     ss << "{\"ollamaAvailable\":" << (up ? "true" : "false")
@@ -1362,7 +1362,6 @@ int main() {
   });
 
   svr.Get("/stats", [&](const httplib::Request &, httplib::Response &res) {
-    cors(res);
     std::ostringstream ss;
     ss << "{\"count\":" << db.size() << ",\"dims\":" << DIMS
        << ",\"algorithms\":[\"bruteforce\",\"kdtree\",\"hnsw\"]"
