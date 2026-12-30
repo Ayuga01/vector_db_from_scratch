@@ -1382,6 +1382,7 @@ int main() {
                     "text/html");
   });
 
-  svr.listen("0.0.0.0", 8080);
+  // Loopback only: there is no authentication, so keep it off the network
+  svr.listen("127.0.0.1", 8080);
   return 0;
 }
