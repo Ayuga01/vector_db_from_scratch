@@ -3,8 +3,8 @@
 //
 //  Measures, on synthetic clustered vectors or the SIFT1M dataset:
 //    - Recall@10 of HNSW / KD-Tree vs exact brute-force ground truth
-//    - Average query latency (microseconds) for all three indexes
-//    - Speedup of HNSW over brute force
+//    - Query latency (average, p50, p99) and single-threaded QPS
+//    - Speedup of HNSW over the faster of two exact brute-force scans
 //
 //  The index implementations (BruteForce, KDTree, HNSW) mirror the ones
 //  in main.cpp so results are representative of the live app.
@@ -13,11 +13,14 @@
 //  Run:    ./benchmark                 (defaults: 10000 vectors, 128 dims)
 //          ./benchmark 20000 256 500   (N dims queries)
 //          ./benchmark 10000 128 200 euclidean
-//          ./benchmark --sift DIR 100000 1000 50   (DIR N queries ef)
+//          ./benchmark --sift DIR 100000 1000 20,50,100   (DIR N queries ef)
+//
+//  ef may be a comma-separated list; every value reuses the same HNSW graph.
 //
 //  SIFT1M: http://corpus-texmex.irisa.fr/ (sift.tar.gz). DIR is the
 //  extracted folder with sift_base.fvecs and sift_query.fvecs. The first N
-//  base vectors are indexed; distance is euclidean.
+//  base vectors are indexed; distance is euclidean. With all 1,000,000, the
+//  brute-force results are also checked against sift_groundtruth.ivecs.
 // =====================================================================
 
 #include <algorithm>
@@ -30,6 +33,7 @@
 #include <iostream>
 #include <queue>
 #include <random>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -111,6 +115,32 @@ public:
     return r;
   }
 };
+
+// Same exact result as BruteForce, but keeps a heap of the best k instead of
+// sorting every distance. This is the fair baseline for the HNSW speedup.
+std::vector<std::pair<float, int>> bruteTopK(const std::vector<VectorItem> &items,
+                                             const std::vector<float> &q, int k,
+                                             const DistFn &dist) {
+  if (k <= 0)
+    return {};
+  std::priority_queue<std::pair<float, int>> heap;
+  for (auto &v : items) {
+    std::pair<float, int> c{dist(q, v.emb), v.id};
+    if ((int)heap.size() < k) {
+      heap.push(c);
+    } else if (c < heap.top()) {
+      heap.pop();
+      heap.push(c);
+    }
+  }
+  std::vector<std::pair<float, int>> r;
+  while (!heap.empty()) {
+    r.push_back(heap.top());
+    heap.pop();
+  }
+  std::reverse(r.begin(), r.end());
+  return r;
+}
 
 // =====================================================================
 //  KD-TREE  (mirrors main.cpp)
@@ -439,6 +469,26 @@ std::vector<std::vector<float>> readFvecs(const std::string &path, int n,
   return data;
 }
 
+// Read the first k neighbor ids of up to n queries from an .ivecs file, which
+// has the .fvecs layout with int32 values. Distances are not stored, so set 0.
+std::vector<std::vector<std::pair<float, int>>>
+readTruth(const std::string &path, int n, int k) {
+  std::ifstream f(path, std::ios::binary);
+  std::vector<std::vector<std::pair<float, int>>> truth;
+  std::int32_t d = 0;
+  while ((int)truth.size() < n && f.read((char *)&d, sizeof d) && d >= k &&
+         d <= 10000) {
+    std::vector<std::int32_t> ids(d);
+    if (!f.read((char *)ids.data(), d * sizeof(std::int32_t)))
+      break;
+    std::vector<std::pair<float, int>> row;
+    for (int i = 0; i < k; i++)
+      row.push_back({0.0f, ids[i]});
+    truth.push_back(std::move(row));
+  }
+  return truth;
+}
+
 // =====================================================================
 //  METRICS
 // =====================================================================
@@ -458,12 +508,78 @@ double recallAt(const std::vector<std::pair<float, int>> &approx,
   return (double)hit / (double)truth.size();
 }
 
-template <typename F> long long timeUs(F fn) {
-  auto t0 = std::chrono::high_resolution_clock::now();
+template <typename F> double timeUs(F fn) {
+  auto t0 = std::chrono::steady_clock::now();
   fn();
-  return std::chrono::duration_cast<std::chrono::microseconds>(
-             std::chrono::high_resolution_clock::now() - t0)
+  return std::chrono::duration<double, std::micro>(
+             std::chrono::steady_clock::now() - t0)
       .count();
+}
+
+struct RunStats {
+  std::vector<double> best;      // fastest time seen for each query
+  std::vector<double> roundAvgs; // average latency of each timing round
+  double avg = 0, p50 = 0, p99 = 0;
+  std::vector<std::vector<std::pair<float, int>>> results;
+};
+
+// Time the first n queries against one index and merge them into s, keeping
+// each query's fastest time. Each index gets its own pass so that a full scan
+// does not evict another index's data from the CPU cache.
+template <typename F>
+void runRound(RunStats &s, const std::vector<std::vector<float>> &queries,
+              int n, F search) {
+  s.best.resize(n, 1e300);
+  s.results.resize(n);
+  double total = 0;
+  for (int i = 0; i < n; i++) {
+    double t = timeUs([&] { s.results[i] = search(queries[i]); });
+    s.best[i] = std::min(s.best[i], t);
+    total += t;
+  }
+  s.roundAvgs.push_back(total / n);
+
+  std::vector<double> sorted = s.best;
+  std::sort(sorted.begin(), sorted.end());
+  s.avg = 0;
+  for (double t : sorted)
+    s.avg += t / n;
+  s.p50 = sorted[n / 2];
+  s.p99 = sorted[n * 99 / 100];
+}
+
+// How much slower the worst round was than the best one, in percent.
+double spread(const RunStats &s) {
+  auto [lo, hi] = std::minmax_element(s.roundAvgs.begin(), s.roundAvgs.end());
+  return 100.0 * (*hi / *lo - 1.0);
+}
+
+double avgRecall(const RunStats &run, const RunStats &exact, int k) {
+  double sum = 0;
+  for (size_t i = 0; i < run.results.size(); i++)
+    sum += recallAt(run.results[i], exact.results[i], k);
+  return run.results.empty() ? 0.0 : 100.0 * sum / run.results.size();
+}
+
+void printRow(const std::string &name, const RunStats &s, double recall,
+              double baselineUs) {
+  std::cout << std::fixed << std::setprecision(1) << std::left << std::setw(21)
+            << name << std::right << std::setw(11) << s.avg << std::setw(11)
+            << s.p50 << std::setw(11) << s.p99 << std::setw(9)
+            << std::setprecision(0) << 1e6 / s.avg << std::setw(10)
+            << std::setprecision(2) << recall << std::setw(9)
+            << std::setprecision(1) << baselineUs / s.avg << "x"
+            << std::setw(8) << std::setprecision(0) << spread(s) << "%"
+            << std::endl;
+}
+
+std::vector<int> parseInts(const std::string &s) {
+  std::vector<int> v;
+  std::istringstream ss(s);
+  std::string t;
+  while (std::getline(ss, t, ','))
+    v.push_back(std::stoi(t));
+  return v;
 }
 
 // =====================================================================
@@ -475,7 +591,7 @@ int main(int argc, char **argv) {
   int DIMS = 128;  // dimensionality
   int Q = 200;     // number of query vectors
   std::string metric = "cosine";
-  int EF = 50;            // HNSW query-time beam width (matches main.cpp default)
+  std::vector<int> EFS = {20, 50, 100, 200}; // HNSW query beam widths (app: 50)
   const int K = 10;       // Recall@K
   const int CLUSTERS = 200;
   const unsigned SEED = 42;
@@ -489,7 +605,7 @@ int main(int argc, char **argv) {
     N = argc > 3 ? std::stoi(argv[3]) : 100000;
     Q = argc > 4 ? std::stoi(argv[4]) : 1000;
     if (argc > 5)
-      EF = std::stoi(argv[5]);
+      EFS = parseInts(argv[5]);
     metric = "euclidean";
   } else {
     if (argc > 1)
@@ -501,7 +617,7 @@ int main(int argc, char **argv) {
     if (argc > 4)
       metric = argv[4];
     if (argc > 5)
-      EF = std::stoi(argv[5]);
+      EFS = parseInts(argv[5]);
   }
 
   DistFn dist = getDistFn(metric);
@@ -515,7 +631,7 @@ int main(int argc, char **argv) {
   std::cout << "  queries : " << Q << "\n";
   std::cout << "  metric  : " << metric << "\n";
   std::cout << "  k       : " << K << "   (Recall@" << K << ")\n";
-  std::cout << "  HNSW ef : " << EF << "   M=16  ef_build=200\n";
+  std::cout << "  HNSW    : M=16  ef_build=200\n";
   std::cout << "-----------------------------------------------\n";
 
   // ---- load or generate data ----------------------------------------
@@ -550,58 +666,89 @@ int main(int argc, char **argv) {
     bf.insert(v);
     kdt.insert(v);
   }
-  long long hnswBuildMs = timeUs([&] {
-                            for (int i = 0; i < N; i++)
-                              hnsw.insert({i, data[i]}, dist);
-                          }) /
-                          1000;
-  std::cout << "HNSW build time: " << hnswBuildMs << " ms\n";
+  // Exact searches are slow but steady, so they are timed on fewer queries.
+  const int ROUNDS = 3;
+  const int QX = std::min(Q, 200);
+
+  // Exact answers for every query, used to score recall.
+  RunStats truth;
+  runRound(truth, queries, Q, [&](const std::vector<float> &q) {
+    return bruteTopK(bf.items, q, K, dist);
+  });
+
+  RunStats full, heap, kd;
+  auto runExactRound = [&] {
+    runRound(full, queries, QX, [&](const std::vector<float> &q) {
+      return bf.knn(q, K, dist);
+    });
+    runRound(heap, queries, QX, [&](const std::vector<float> &q) {
+      return bruteTopK(bf.items, q, K, dist);
+    });
+    runRound(kd, queries, QX, [&](const std::vector<float> &q) {
+      return kdt.knn(q, K, dist);
+    });
+  };
+  // Brute force sometimes runs 2x slower when first timed after the long HNSW
+  // build, which would inflate the speedup. Time it before the build as well;
+  // the fastest time counts, and the Spread column shows any disagreement.
+  runExactRound();
+
+  double hnswBuildUs = timeUs([&] {
+    for (int i = 0; i < N; i++)
+      hnsw.insert({i, data[i]}, dist);
+  });
+  std::cout << "HNSW build time: " << std::fixed << std::setprecision(1)
+            << hnswBuildUs / 1e6 << " s\n";
   std::cout << "-----------------------------------------------\n";
 
   // ---- run queries --------------------------------------------------
-  long long bfTotal = 0, kdTotal = 0, hnswTotal = 0;
-  double hnswRecall = 0, kdRecall = 0;
-
-  for (int i = 0; i < Q; i++) {
-    const auto &q = queries[i];
-
-    std::vector<std::pair<float, int>> bfRes, kdRes, hnswRes;
-    bfTotal += timeUs([&] { bfRes = bf.knn(q, K, dist); });
-    kdTotal += timeUs([&] { kdRes = kdt.knn(q, K, dist); });
-    hnswTotal += timeUs([&] { hnswRes = hnsw.knn(q, K, EF, dist); });
-
-    hnswRecall += recallAt(hnswRes, bfRes, K); // bf = ground truth
-    kdRecall += recallAt(kdRes, bfRes, K);
+  // Rounds cycle through all the indexes, so a burst of background load on the
+  // machine cannot skew just one of them.
+  std::vector<RunStats> hs(EFS.size());
+  for (int r = 0; r < ROUNDS; r++) {
+    runExactRound();
+    for (size_t e = 0; e < EFS.size(); e++)
+      runRound(hs[e], queries, Q, [&](const std::vector<float> &q) {
+        return hnsw.knn(q, K, EFS[e], dist);
+      });
   }
 
-  double bfAvg = (double)bfTotal / Q;
-  double kdAvg = (double)kdTotal / Q;
-  double hnswAvg = (double)hnswTotal / Q;
-  hnswRecall = 100.0 * hnswRecall / Q;
-  kdRecall = 100.0 * kdRecall / Q;
-
   // ---- report -------------------------------------------------------
-  std::cout << std::fixed << std::setprecision(1);
-  std::cout << "\nRESULTS (averaged over " << Q << " queries)\n";
+  std::cout << "\nRESULTS (one thread, best latency per query, us)\n";
+  std::cout << "HNSW: " << Q << " queries x " << ROUNDS
+            << " rounds. Exact searches: " << QX << " x " << ROUNDS + 1
+            << ".\n";
   std::cout << "-----------------------------------------------\n";
-  std::cout << std::left << std::setw(14) << "Algorithm" << std::right
-            << std::setw(14) << "Avg latency" << std::setw(14) << "Recall@" << K
-            << "\n";
-  std::cout << "-----------------------------------------------\n";
-  std::cout << std::left << std::setw(14) << "Brute Force" << std::right
-            << std::setw(11) << bfAvg << " us" << std::setw(12) << 100.0
-            << " %  (ground truth)\n";
-  std::cout << std::left << std::setw(14) << "KD-Tree" << std::right
-            << std::setw(11) << kdAvg << " us" << std::setw(12) << kdRecall
-            << " %\n";
-  std::cout << std::left << std::setw(14) << "HNSW" << std::right
-            << std::setw(11) << hnswAvg << " us" << std::setw(12) << hnswRecall
-            << " %\n";
-  std::cout << "-----------------------------------------------\n";
+  std::cout << std::left << std::setw(21) << "Algorithm" << std::right
+            << std::setw(11) << "avg" << std::setw(11) << "p50" << std::setw(11)
+            << "p99" << std::setw(9) << "QPS" << std::setw(10) << "Recall%"
+            << std::setw(10) << "Speedup" << std::setw(9) << "Spread"
+            << std::endl;
+  printRow("Brute Force (sort)", full, avgRecall(full, truth, K), heap.avg);
+  printRow("Brute Force (heap)", heap, avgRecall(heap, truth, K), heap.avg);
+  printRow("KD-Tree", kd, avgRecall(kd, truth, K), heap.avg);
+  bool noisy = spread(full) > 10 || spread(heap) > 10 || spread(kd) > 10;
+  for (size_t e = 0; e < EFS.size(); e++) {
+    printRow("HNSW ef=" + std::to_string(EFS[e]), hs[e],
+             avgRecall(hs[e], truth, K), heap.avg);
+    noisy = noisy || spread(hs[e]) > 10;
+  }
+  if (noisy)
+    std::cout << "WARNING: rounds differ by more than 10%. Close other apps and "
+                 "rerun.\n";
 
-  if (hnswAvg > 0)
-    std::cout << "HNSW speedup vs brute force: " << std::setprecision(2)
-              << (bfAvg / hnswAvg) << "x\n";
+  // The published ground truth only applies to the full base set.
+  if (sift && N == 1000000) {
+    RunStats official;
+    official.results =
+        readTruth(std::string(argv[2]) + "/sift_groundtruth.ivecs", Q, K);
+    if ((int)official.results.size() == Q)
+      std::cout << "Brute force vs official SIFT1M ground truth: "
+                << std::setprecision(2) << avgRecall(truth, official, K)
+                << "% match\n";
+    else
+      std::cout << "Official ground truth not found, check skipped\n";
+  }
   std::cout << "===============================================\n";
   return 0;
 }

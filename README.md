@@ -153,18 +153,23 @@ Ask a question about the documents you inserted:
 
 ## Benchmark
 
-`benchmark.cpp` measures query latency and Recall@10 (the share of the true 10 nearest neighbors found) against exact brute-force search.
+`benchmark.cpp` measures query latency, single-threaded queries per second (QPS), and Recall@10 (the share of the true 10 nearest neighbors found) against exact brute-force search.
 
-Results on the first 100,000 vectors of [SIFT1M](http://corpus-texmex.irisa.fr/) (128 dimensions, euclidean distance), averaged over 1,000 queries:
+Results on the first 100,000 vectors of [SIFT1M](http://corpus-texmex.irisa.fr/) (128 dimensions, euclidean distance):
 
-| Index | Avg latency | Recall@10 | Speedup |
-|---|---|---|---|
-| Brute Force | ~7 ms | 100% | 1x |
-| KD-Tree | ~12 ms | 100% | 0.6x |
-| HNSW (`ef=50`, app default) | ~0.3 ms | 98.8% | ~23x |
-| HNSW (`ef=100`) | ~0.5 ms | 99.8% | ~14x |
+| Index | Avg latency | p99 latency | QPS | Recall@10 | Speedup |
+|---|---|---|---|---|---|
+| Brute Force (sorts all distances, used in the app) | 7.03 ms | 7.21 ms | 142 | 100% | 0.4x |
+| Brute Force (keeps a top-10 heap) | 2.74 ms | 2.81 ms | 365 | 100% | 1x |
+| KD-Tree | 11.46 ms | 12.60 ms | 87 | 100% | 0.2x |
+| HNSW (`ef=20`) | 0.064 ms | 0.125 ms | 15,523 | 93.95% | 42.5x |
+| HNSW (`ef=50`, app default) | 0.119 ms | 0.161 ms | 8,439 | 98.80% | 23.1x |
+| HNSW (`ef=100`) | 0.207 ms | 0.293 ms | 4,825 | 99.78% | 13.2x |
+| HNSW (`ef=200`) | 0.363 ms | 0.515 ms | 2,757 | 99.98% | 7.5x |
 
-Measured on an Apple M6, single-threaded, with `M=16` and `ef_build=200`. The brute-force baseline is this project's own implementation. KD-Tree is slower than brute force here because it can rarely skip branches in 128 dimensions.
+Measured on an Apple M6 with `-O2`, one thread, `M=16` and `ef_build=200`. HNSW uses 1,000 queries and the exact searches use 200. Each query is timed in several rounds and its fastest time is kept.
+
+Speedup is relative to the faster brute-force version. Both brute-force versions are this project's own scalar code, so an optimized SIMD scan would narrow the gap. KD-Tree is slower than brute force here because it can rarely skip branches in 128 dimensions.
 
 Run it on synthetic data:
 
@@ -178,7 +183,7 @@ Or reproduce the SIFT1M results (160 MB download, takes a minute or two to run):
 ```bash
 curl -O ftp://ftp.irisa.fr/local/texmex/corpus/sift.tar.gz
 tar -xzf sift.tar.gz
-./benchmark --sift sift 100000 1000 50
+./benchmark --sift sift 100000 1000 20,50,100,200
 ```
 
 ## API
