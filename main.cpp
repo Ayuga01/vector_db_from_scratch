@@ -1297,10 +1297,15 @@ int main() {
     for (size_t i = 0; i < docs.size(); i++) {
       if (i)
         ss << ',';
-      // Truncate text preview to 120 chars
-      std::string preview = docs[i].text.substr(0, 120);
-      if (docs[i].text.size() > 120)
-        preview += "…";
+      // Truncate text preview to 120 bytes, backing up to the start of a UTF-8
+      // character so that none is cut in half
+      std::string preview = docs[i].text;
+      if (preview.size() > 120) {
+        size_t cut = 120;
+        while (cut > 0 && ((unsigned char)preview[cut] & 0xC0) == 0x80)
+          cut--;
+        preview = preview.substr(0, cut) + "…";
+      }
       ss << "{\"id\":" << docs[i].id << ",\"title\":" << jS(docs[i].title)
          << ",\"preview\":" << jS(preview) << ",\"words\":"
          << (int)std::count(docs[i].text.begin(), docs[i].text.end(), ' ') + 1
