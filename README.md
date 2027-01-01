@@ -155,7 +155,21 @@ Ask a question about the documents you inserted:
 
 `benchmark.cpp` measures query latency, single-threaded queries per second (QPS), and Recall@10 (the share of the true 10 nearest neighbors found) against exact brute-force search.
 
-Results on the first 100,000 vectors of [SIFT1M](http://corpus-texmex.irisa.fr/) (128 dimensions, euclidean distance):
+Results on all 1,000,000 vectors of [SIFT1M](http://corpus-texmex.irisa.fr/) (128 dimensions, euclidean distance):
+
+| Index | Avg latency | p99 latency | QPS | Recall@10 | Speedup |
+|---|---|---|---|---|---|
+| Brute Force (sorts all distances, used in the app) | 81.88 ms | 83.17 ms | 12 | 100% | 0.3x |
+| Brute Force (keeps a top-10 heap) | 26.90 ms | 27.11 ms | 37 | 100% | 1x |
+| KD-Tree | 151.15 ms | 154.83 ms | 7 | 100% | 0.2x |
+| HNSW (`ef=20`) | 0.167 ms | 0.287 ms | 5,995 | 86.74% | 161.2x |
+| HNSW (`ef=50`, app default) | 0.315 ms | 0.421 ms | 3,175 | 96.07% | 85.4x |
+| HNSW (`ef=100`) | 0.555 ms | 0.728 ms | 1,801 | 98.97% | 48.4x |
+| HNSW (`ef=200`) | 0.993 ms | 1.330 ms | 1,007 | 99.81% | 27.1x |
+
+Building the HNSW index took about 17 minutes on one thread. Brute force matches the dataset's official ground truth on 99.94% of neighbors, and the rest are exact distance ties.
+
+Results on the first 100,000 vectors:
 
 | Index | Avg latency | p99 latency | QPS | Recall@10 | Speedup |
 |---|---|---|---|---|---|
@@ -178,12 +192,18 @@ g++ -std=c++17 -O2 benchmark.cpp -o benchmark
 ./benchmark
 ```
 
-Or reproduce the SIFT1M results (160 MB download, takes a minute or two to run):
+Or reproduce the 100,000-vector SIFT1M results (160 MB download, takes a minute or two to run):
 
 ```bash
 curl -O ftp://ftp.irisa.fr/local/texmex/corpus/sift.tar.gz
 tar -xzf sift.tar.gz
 ./benchmark --sift sift 100000 1000 20,50,100,200
+```
+
+For the full 1M results, which take about 20 minutes:
+
+```bash
+./benchmark --sift sift 1000000 1000 20,50,100,200
 ```
 
 ## API
